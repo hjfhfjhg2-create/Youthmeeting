@@ -2384,6 +2384,15 @@ notify pgrst, 'reload schema';</pre>
                         try { let o = typeof t.installments === 'string' ? JSON.parse(t.installments) : t.installments; if (o) db.bonusReason[String(t.trip_type).slice(8)] = o; } catch (e) {}
                         return;
                     }
+                    if (String(t.trip_type).startsWith('GUESTS|')) {   // ضيوف الرحلات (أسماء غير مسجلة)
+                        const gk = String(t.trip_type).slice(7);
+                        try {
+                            let o = typeof t.installments === 'string' ? JSON.parse(t.installments) : t.installments;
+                            if (!db.tripsData[gk]) db.tripsData[gk] = { fee: t.fee || 0, reservations: {} }; else if (!db.tripsData[gk].fee) db.tripsData[gk].fee = t.fee || 0;
+                            Object.keys(o || {}).forEach(id => { const g = o[id]; db.tripsData[gk].reservations[id] = { paid: g.paid || 0, installments: g.items || [], discount: g.discount || 0, refunded: !!g.refunded, refundAmount: g.refundAmount || 0, refundDate: g.refundDate || '', regAt: g.regAt || 0, guest: g.guest, seq: g.regAt || Date.now() }; });
+                        } catch (e) {}
+                        return;
+                    }
                     if (String(t.trip_type).startsWith('CONTEST|')) {   // المسابقات
                         try { let o = typeof t.installments === 'string' ? JSON.parse(t.installments) : t.installments; if (o) db.contests.push({ key: t.trip_type, ...o }); } catch (e) {}
                         return;
@@ -3827,8 +3836,25 @@ notify pgrst, 'reload schema';</pre>
         function tripMember(id) { const m = db.members.find(x => x.id == id); if (m) return m; const r = getTripObj().reservations[id]; return (r && r.guest) ? { id: Number(id), name: r.guest, family: 'ضيف', gender: '', guest: true } : null; }
         function tripIds(trip) { return Object.keys(trip.reservations).sort((a, b) => (trip.reservations[a].seq || 0) - (trip.reservations[b].seq || 0)); }
         function tripDue(t, r) { return Math.max((t.fee || 0) - (r.discount || 0), 0); }
+        let _gChain = Promise.resolve();
+        function persistGuests(key) {
+            const trip = db.tripsData[key] || { fee: 0, reservations: {} }, map = {};
+            Object.keys(trip.reservations).forEach(id => { const r = trip.reservations[id]; if (r.guest) map[id] = { paid: r.paid || 0, items: r.installments || [], discount: r.discount || 0, refunded: !!r.refunded, refundAmount: r.refundAmount || 0, refundDate: r.refundDate || '', regAt: r.regAt || 0, guest: r.guest }; });
+            const snap = JSON.stringify(map), gk = 'GUESTS|' + key, fee = trip.fee || 0;
+            _gChain = _gChain.then(async () => {
+                try {
+                    await _supabase.from('trips').delete().eq('trip_type', gk);
+                    if (snap === '{}') return true;
+                    const r = await _supabase.from('trips').insert([{ trip_type: gk, member_id: null, fee: fee, paid: 0, installments: snap }]);
+                    if (r.error) { alert('❌ تعذر حفظ أسماء الضيوف:\n' + r.error.message); return false; }
+                    return true;
+                } catch (e) { console.error(e); return false; }
+            });
+            return _gChain;
+        }
         async function saveTripRes(key, trip, id) {
             let res = trip.reservations[id]; if (!res) return;
+            if (Number(id) < 0) { await persistGuests(key); return; }
             let r = await _supabase.from('trips').upsert([{ trip_type: key, member_id: id, fee: trip.fee || 0, paid: res.paid || 0, installments: packInst(res) }], { onConflict: 'trip_type,member_id' });
             if (r.error) toast('❌ تعذر الحفظ: ' + r.error.message);
         }
@@ -3842,7 +3868,8 @@ notify pgrst, 'reload schema';</pre>
             autoArchiveTrip();
             clearTimeout(_tripFeeTimer);
             _tripFeeTimer = setTimeout(async () => {  // والحفظ في قاعدة البيانات بعد ما توقف كتابة
-                let rows = Object.keys(trip.reservations).map(id => ({ trip_type: key, member_id: id, fee: trip.fee || 0, paid: trip.reservations[id].paid || 0, installments: packInst(trip.reservations[id]) }));
+                let rows = Object.keys(trip.reservations).filter(id => Number(id) >= 0).map(id => ({ trip_type: key, member_id: id, fee: trip.fee || 0, paid: trip.reservations[id].paid || 0, installments: packInst(trip.reservations[id]) }));
+                if (Object.keys(trip.reservations).some(i => Number(i) < 0)) persistGuests(key);
                 if (!rows.length) return;
                 let r = await _supabase.from('trips').upsert(rows, { onConflict: 'trip_type,member_id' });
                 if (r.error) toast('❌ تعذر حفظ السعر: ' + r.error.message);
@@ -3947,16 +3974,16 @@ notify pgrst, 'reload schema';</pre>
             const dupM = db.members.find(m => norm1(m.name) === name && trip.reservations[m.id]);
             if (dupG || dupM) { toast('الاسم ده مضاف في الرحلة قبل كده'); return false; }
             let id; do { id = -(Math.floor(Math.random() * 2000000000) + 1); } while (trip.reservations[id]);
-            let r = await _supabase.from('trips').upsert([{
-                trip_type: key, member_id: id, fee: trip.fee || 0, paid: 0,
-                installments: JSON.stringify({ items: [], discount: 0, refunded: false, refundAmount: 0, refundDate: '', regAt: Date.now(), guest: name })
-            }], { onConflict: 'trip_type,member_id' });
-            if (r.error) { toast('❌ تعذر إضافة الاسم: ' + r.error.message); return false; }
-            await loadData(); renderTripTable(); autoArchiveTrip();
+            trip.reservations[id] = { paid: 0, installments: [], discount: 0, refunded: false, refundAmount: 0, refundDate: '', regAt: Date.now(), guest: name, seq: Date.now() };
+            renderTripTable();
+            const ok = await persistGuests(key);
+            if (!ok) { delete trip.reservations[id]; renderTripTable(); return false; }
+            autoArchiveTrip();
             toast('تمت إضافة «' + name + '» للرحلة ✅');
             return true;
         }
         async function removeMemberFromTrip(id) {
+            if (Number(id) < 0) { const k = getActiveTripKey(); delete getTripObj().reservations[id]; renderTripTable(); await persistGuests(k); autoArchiveTrip(); return; }
             await _supabase.from('trips').delete().eq('trip_type', getActiveTripKey()).eq('member_id', id);
             await loadData();
             renderTripTable();
@@ -3974,7 +4001,8 @@ notify pgrst, 'reload schema';</pre>
             let nowStr = new Date().toLocaleDateString('ar-EG');
             let updatedInstallments = [...res.installments, { amount: amt, date: nowStr }];
 
-            await _supabase.from('trips').upsert([{ 
+            if (Number(id) < 0) { res.paid = newPaid; res.installments = updatedInstallments; await persistGuests(key); }
+            else await _supabase.from('trips').upsert([{ 
                 trip_type: key, 
                 member_id: id, 
                 fee: trip.fee, 
@@ -4103,6 +4131,7 @@ notify pgrst, 'reload schema';</pre>
                         db.tripArchive = (db.tripArchive || []).filter(x => x.key !== key).concat([{ key, ...snap }]);
                         if (clearSheet) {
                             await _supabase.from('trips').delete().eq('trip_type', snap.type);
+                            await _supabase.from('trips').delete().eq('trip_type', 'GUESTS|' + snap.type);
                             delete _archKeys[snap.type]; _archFresh[snap.type] = true;
                         }
                         resolve(true);
@@ -4460,6 +4489,7 @@ notify pgrst, 'reload schema';</pre>
                 let type = getActiveTripKey();
                 if (tripSnapshot().attendees > 0) await autoArchiveTrip(true);
                 await _supabase.from('trips').delete().eq('trip_type', type);
+                await _supabase.from('trips').delete().eq('trip_type', 'GUESTS|' + type);
                 delete _archKeys[type]; _archFresh[type] = true; delete _archWarned[type];
                 document.getElementById('trip-event-name').value = ''; document.getElementById('trip-event-date').value = localISO();
                 await loadData();
@@ -4876,7 +4906,7 @@ notify pgrst, 'reload schema';</pre>
 
                 // بناء tripsData
                 (tripsRes.data || []).forEach(t => {
-                    if (String(t.trip_type).startsWith('ARCHIVE|') || String(t.trip_type).startsWith('CONTEST|') || String(t.trip_type).startsWith('BREASON|')) return;
+                    if (String(t.trip_type).startsWith('ARCHIVE|') || String(t.trip_type).startsWith('CONTEST|') || String(t.trip_type).startsWith('BREASON|') || String(t.trip_type).startsWith('GUESTS|')) return;
                     if (!backup.dbSnapshot.tripsData[t.trip_type]) {
                         backup.dbSnapshot.tripsData[t.trip_type] = {
                             fee: t.fee || 0,
